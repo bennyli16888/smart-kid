@@ -7,8 +7,18 @@ const { spawn } = require("node:child_process");
 const assert = require("node:assert/strict");
 
 const root = path.resolve(__dirname, "..");
+const sitePath = "/smart-kid/";
+const cachedTrack = "audio/voices/XiaoXia/hello.mp3?v=0.9.0";
+const uncachedTrack = "audio/voices/XiaoXia/zh-3-29.mp3?v=0.9.0";
 const server = http.createServer((req, res) => {
-  let file = path.join(root, decodeURIComponent((req.url || "/").split("?")[0]));
+  const pathname = new URL(req.url, "http://localhost").pathname;
+  if (pathname === "/cache-setup") {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<!doctype html><title>Cache setup</title>");
+    return;
+  }
+  if (!pathname.startsWith(sitePath)) return res.writeHead(404).end();
+  let file = path.join(root, decodeURIComponent(pathname.slice(sitePath.length)));
   // Like GitHub Pages, a directory request serves its index.html, so the
   // service worker can precache "./" as the app shell.
   if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, "index.html");
@@ -17,6 +27,17 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.setHeader("Content-Type", file.endsWith(".mp3") ? "audio/mpeg" : file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : file.endsWith(".svg") ? "image/svg+xml" : file.endsWith(".webmanifest") ? "application/manifest+json" : file.endsWith(".png") ? "image/png" : file.endsWith(".json") ? "application/json" : "text/html");
+  res.setHeader("Cache-Control", "no-store");
+  const range = file.endsWith(".mp3") && /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || "");
+  if (range) {
+    const size = fs.statSync(file).size;
+    const start = Number(range[1]);
+    const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    if (start > end) return res.writeHead(416, { "Content-Range": `bytes */${size}` }).end();
+    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": end - start + 1 });
+    fs.createReadStream(file, { start, end }).pipe(res);
+    return;
+  }
   fs.createReadStream(file).pipe(res);
 });
 
@@ -69,21 +90,43 @@ async function main() {
       if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails));
       return response.result.value;
     };
-    const url = process.env.SITE_URL || `http://127.0.0.1:${server.address().port}/index.html`;
-    const navigation = await send("Page.navigate", { url });
-    for (let n = 0; n < 50 && !(await run("document.readyState === 'complete' && typeof renderHome === 'function' && window.appReady")); n++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
+    const waitFor = async (expression, message) => {
+      for (let n = 0; n < 100; n++) {
+        if (await run(expression)) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.fail(message);
+    };
+    const url = process.env.SITE_URL || `http://127.0.0.1:${server.address().port}${sitePath}`;
+    if (!process.env.SITE_URL) {
+      await send("Page.navigate", { url: new URL("/cache-setup", url).href });
+      await waitFor("document.title === 'Cache setup'", "cache setup page did not load");
+      await run(`(async () => {
+        await caches.open('other-app-cache');
+        await caches.open('smartkid-v0.9.0-shell');
+        await (await caches.open('smartkid-v0.9.0-audio')).add(${JSON.stringify(new URL(cachedTrack, url).href)});
+      })()`);
     }
+    const navigation = await send("Page.navigate", { url });
+    const appLoaded = "document.readyState === 'complete' && typeof renderHome === 'function' && !!window.appReady";
+    await waitFor(appLoaded, `Page did not load: ${JSON.stringify(navigation)}`);
     await run("window.appReady");
-    assert.ok(await run("document.querySelector('#screen-home') !== null"), `Page not loaded: ${JSON.stringify(navigation)}, ${await run("location.href + ': ' + document.body?.textContent?.slice(0, 100)")}`);
-    assert.equal(await run("(() => { const button = document.querySelector('#home-button'); const icon = button.querySelector('.home-button-icon'); return document.querySelector('link[rel=icon]').getAttribute('href') === 'css/favicon.png?v=0.9.0' && icon.complete && icon.naturalWidth === 256 && getComputedStyle(button).width === '60px' && getComputedStyle(button).borderRadius === '50%' && document.querySelector('.brand small').textContent === 'v0.9' && !document.querySelector('.brand-icon'); })()"), true, "the complete user-provided v0.9 icon is used in the enlarged circular Home button");
+    assert.equal(await run("(() => { const button = document.querySelector('#home-button'); const icon = button.querySelector('.home-button-icon'); return document.querySelector('link[rel=icon]').getAttribute('href') === 'css/favicon.png?v=0.9.0' && icon.complete && icon.naturalWidth === 256 && getComputedStyle(button).width === '60px' && getComputedStyle(button).borderRadius === '50%' && document.querySelector('.brand small').textContent === 'v1.0' && !document.querySelector('.brand-icon'); })()"), true, "v1.0 retains the complete user-provided icon in the enlarged circular Home button");
     assert.equal(await run("document.querySelector('link[rel=manifest]')?.getAttribute('href')"), "manifest.webmanifest", "PWA manifest is linked for installable offline use");
     assert.equal(await run("document.querySelector('link[rel=apple-touch-icon]')?.getAttribute('href')"), "icons/apple-touch-icon.png", "iOS home-screen icon is linked");
     assert.equal(await run("document.querySelector('meta[property=\"og:image\"]')?.getAttribute('content')"), "https://bennyli16888.github.io/smart-kid/icons/icon-512.png", "shared links carry a preview image");
-    for (let n = 0; n < 100 && !(await run("(async () => { const registration = await navigator.serviceWorker.getRegistration(); return Boolean(registration?.active) && (await caches.keys()).some(key => key.startsWith('smartkid-v0.9.0')); })()")); n++) {
-      await new Promise(resolve => setTimeout(resolve, 100));
+    await waitFor("!!navigator.serviceWorker.controller", "the service worker did not take control");
+    assert.equal(await run("caches.has('smartkid-v1.0.0-shell')"), true, "the v1.0 app shell is precached");
+    if (!process.env.SITE_URL) {
+      assert.equal(await run("caches.has('other-app-cache')"), true, "activation leaves other apps' caches alone");
+      assert.equal(await run("caches.has('smartkid-v0.9.0-shell')"), false, "activation removes the old app shell");
+      assert.equal(await run(`caches.match(${JSON.stringify(cachedTrack)}).then(Boolean)`), true, "activation preserves existing narration");
+      assert.deepEqual(await run(`(async () => {
+        const url = ${JSON.stringify(uncachedTrack)};
+        const response = await fetch(url, { headers: { Range: 'bytes=0-127' } });
+        return [response.status, (await response.arrayBuffer()).byteLength, !!(await caches.match(url))];
+      })()`), [206, 128, false], "a range cache miss receives the original network response without caching it");
     }
-    assert.equal(await run("(async () => { const registration = await navigator.serviceWorker.getRegistration(); return Boolean(registration?.active) && (await caches.keys()).some(key => key.startsWith('smartkid-v0.9.0')); })()"), true, "service worker registers and precaches the app shell for offline use");
     assert.equal(await run("document.querySelector('#screen-home').classList.contains('active')"), true);
     assert.equal(await run("typeof CHARACTERS"), "object", `Page script error: ${browserErrors.join("; ")}`);
     assert.equal(await run("CHARACTERS.length"), 10);
@@ -96,7 +139,7 @@ async function main() {
     assert.equal(await run("document.querySelector('#voice-menu .voice-hint')"), null, "do not show the obsolete missing-audio hint");
     assert.equal(await run("document.querySelector('[data-subject=songs], #song-settings')"), null, "remove the songs section");
     assert.equal(await run("document.querySelector('#screen-home #object-settings')"), null, "object choices belong in the lesson, not home settings");
-    await run("window.nativeFetch = window.fetch; window.voiceFetchPaths = []; window.fetch = (input, ...args) => { window.voiceFetchPaths.push(new URL(input, location.href).pathname); return window.nativeFetch(input, ...args); }");
+    await run("window.nativeFetch = window.fetch; window.voiceFetchPaths = []; window.fetch = (input, ...args) => { window.voiceFetchPaths.push(new URL(input, location.href).pathname.slice(new URL('.', location.href).pathname.length - 1)); return window.nativeFetch(input, ...args); }");
     await run("document.querySelector('#voice-picker-button').click(); document.querySelector('[data-voice=XiaoYou]').click()");
     for (let n = 0; n < 20 && !(await run("window.voiceFetchPaths.includes('/audio/voices/XiaoYou/hello.mp3')")); n++) {
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -135,8 +178,7 @@ async function main() {
       assert.deepEqual(await run("window.directVoiceUrls"), ["audio/voices/XiaoXia/n-82.mp3?v=0.9.0"], "direct playback never substitutes another voice");
       await run(`window.preloads = []; window.originalPreload = continuousAudio.preload; continuousAudio.preload = (ids, voiceId) => { window.preloads.push({ids, voiceId}); return new Promise(resolve => setTimeout(resolve, 80)); }; window.originalNarratorPlay = narrator.play; window.narrationCalls = []; narrator.play = ids => window.narrationCalls.push(ids); state.voiceId = 'XiaoXia'; state.subject = 'math'; state.items = [{a:2,b:3,op:'+',answer:5},{a:1,b:2,op:'−',answer:1}]; state.index = 0; narrator.enabled = false; renderLesson()`);
       assert.equal(await run("window.preloads.length"), 0, "muted lessons do not preload course audio");
-      await run("narrator.enabled = true; window.preloads.length = 0; renderLesson()");
-      assert.equal(await run("window.preloads.length === 0 && window.narrationCalls.at(-1).join('|') === 'n-2|plus|n-3|question'"), true, "the current question starts before background preloading");
+      assert.equal(await run("narrator.enabled = true; window.preloads.length = 0; renderLesson(); window.preloads.length === 0 && window.narrationCalls.at(-1).join('|') === 'n-2|plus|n-3|question'"), true, "the current question starts before background preloading");
       for (let n = 0; n < 100 && !(await run("window.preloads.length > 0")); n++) {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
@@ -191,8 +233,7 @@ async function main() {
       await run("document.querySelector('#start-button').click(); document.querySelector('#home-button').click()");
       assert.equal(await run("window.buttonSoundCalls"), 2, "clicks while muted do not play a chime");
       await run("document.querySelector('#start-button').click(); window.savedPlay = narrator.audio.play; narrator.audio.play = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); document.querySelector('#listen-button').click()");
-      await new Promise(resolve => setTimeout(resolve, 100));
-      assert.equal(await run("document.querySelector('#sound-status').getClientRects().length > 0 && document.querySelector('#sound-status').textContent.includes('拦截')"), true, "playback errors remain visible in the lesson");
+      await waitFor("document.querySelector('#sound-status').getClientRects().length > 0 && document.querySelector('#sound-status').textContent.includes('拦截')", "playback errors remain visible in the lesson");
       await run("narrator.audio.play = window.savedPlay; narrator.play(questionTracks())");
       assert.equal(await run("narrator.enabled && narrator.audio.currentTime > .1 && document.querySelector('#sound-status').hidden"), true, "listen still enables playback and clears the error after removing the preview panel");
       await run("document.querySelector('#sound-button').click(); renderHome()");
@@ -201,10 +242,10 @@ async function main() {
     } else {
       await run("document.querySelector('#sound-button').click()");
       assert.equal(await run("narrator.enabled"), true, "sound switch stays usable without narration assets");
-      for (let n = 0; n < 40 && !(await run("document.querySelector('#sound-status').textContent.includes('新语音尚未安装')")); n++) {
+      for (let n = 0; n < 40 && !(await run("document.querySelector('#sound-status').textContent.includes('请联网后重试')")); n++) {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
-      assert.equal(await run("document.querySelector('#sound-status').textContent.includes('新语音尚未安装')"), true);
+      assert.equal(await run("document.querySelector('#sound-status').textContent.includes('请联网后重试')"), true);
       await run("document.querySelector('#sound-button').click()");
       assert.equal(await run("narrator.enabled"), false);
       assert.equal(await run("window.buttonSoundCalls"), 1, "button chime plays on mute while sound is enabled");
@@ -374,6 +415,29 @@ async function main() {
       await new Promise(resolve => setTimeout(resolve, 350));
       const lessonImage = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
       fs.writeFileSync(path.join(process.env.SCREENSHOT_DIR, "smartkid-english.png"), Buffer.from(lessonImage.data, "base64"));
+    }
+    if (!process.env.SITE_URL) {
+      await run(`(async () => {
+        localStorage.setItem('smartkid_voice', 'XiaoXia');
+        await fetch(${JSON.stringify(cachedTrack)}).then(response => response.arrayBuffer());
+      })()`);
+      const previousLoad = await run("performance.timeOrigin");
+      await new Promise(resolve => server.close(resolve));
+      await send("Page.reload");
+      await waitFor(`performance.timeOrigin !== ${previousLoad} && (${appLoaded})`, "the app shell did not reload offline");
+      await run("window.appReady");
+      assert.equal(await run("document.querySelector('#screen-home').classList.contains('active') && document.querySelector('#voice-status').hidden"), true, "offline reload opens the home page without a voice error");
+      await run("document.querySelector('#voice-picker-button').click()");
+      assert.equal(await run("!document.querySelector('#voice-menu').hidden && document.querySelector('[data-voice=XiaoXia]').getAttribute('aria-checked') === 'true'"), true, "voice selection stays usable and preserves the chosen voice offline");
+      assert.equal(await run("continuousAudio.recording('hello', 'XiaoXia').then(recording => recording.samples.length > 0)"), true, "cached narration decodes offline");
+      const original = fs.readFileSync(path.join(root, cachedTrack.split("?")[0]));
+      assert.deepEqual(await run(`(async () => {
+        const response = await fetch(${JSON.stringify(cachedTrack)}, { headers: { Range: 'bytes=0-127' } });
+        return [response.status, response.headers.get('Content-Range'), [...new Uint8Array(await response.arrayBuffer())]];
+      })()`), [206, `bytes 0-127/${original.length}`, [...original.subarray(0, 128)]], "cached narration serves the correct bytes to native media requests offline");
+      await run("narrator.playSelectedTrack('hello', 'XiaoXia')");
+      assert.equal(await run("narrator.audio.ended && narrator.audio.currentTime > .1"), true, "native MP3 playback also works offline for cached narration");
+      console.log("OK: partial audio response, scoped cache upgrade, offline reload, voice picker and cached playback");
     }
     console.log("OK: voice-specific narration and preloading, continuous audio, cached replay, autoplay handling, 10 colorful themes, custom lessons/ranges/repeats, in-lesson object picker, preserved explanation progress, responsive layouts");
   } finally {

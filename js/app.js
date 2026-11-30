@@ -17,7 +17,6 @@ function stored(key, fallback) {
 }
 const DEFAULT_VOICE_ID = "XiaoYu";
 let voiceManifest = null;
-const voiceAvailability = new Map();
 const state = {
   subject: "zh", level: 1, count: 10, countMode: "10", repeat: false, ratio: .1,
   limit: 10, objectId: "candy", voiceId: stored("smartkid_voice", DEFAULT_VOICE_ID),
@@ -45,14 +44,12 @@ function renderVoiceOptions() {
   options.replaceChildren();
   for (const voice of voiceManifest.voices) {
     const button = document.createElement("button");
-    const available = voiceAvailability.get(voice.id);
     button.type = "button";
     button.className = "voice-option";
     button.dataset.voice = voice.id;
     button.setAttribute("role", "radio");
     button.setAttribute("aria-checked", String(state.voiceId === voice.id));
-    button.disabled = available === false;
-    button.textContent = available === false ? `${voice.name}（音频待上传）` : voice.name;
+    button.textContent = voice.name;
     button.onclick = () => {
       cancelScheduledCoursePreload();
       narrator.stop();
@@ -81,15 +78,9 @@ async function initializeVoicePicker() {
   if (!Array.isArray(voiceManifest.voices) || !voiceManifest.voices.length || !voiceManifest.output_template) {
     throw new Error("voice-manifest-invalid");
   }
-  const availability = await Promise.all(voiceManifest.voices.map(async voice => {
-    const result = await fetch(`${voiceAudioUrl("zh-1-0", voice.id)}?v=0.9.0`, { method: "HEAD" });
-    return [voice.id, result.ok];
-  }));
-  availability.forEach(([id, available]) => voiceAvailability.set(id, available));
-  if (!voiceAvailability.get(state.voiceId)) {
-    state.voiceId = voiceAvailability.get(DEFAULT_VOICE_ID)
-      ? DEFAULT_VOICE_ID
-      : voiceManifest.voices.find(voice => voiceAvailability.get(voice.id))?.id || DEFAULT_VOICE_ID;
+  if (!voiceManifest.voices.some(voice => voice.id === state.voiceId)) {
+    state.voiceId = (voiceManifest.voices.find(voice => voice.id === DEFAULT_VOICE_ID)
+      || voiceManifest.voices[0]).id;
     save();
   }
   renderVoiceOptions();
@@ -166,7 +157,7 @@ const narrator = {
           setSoundError("浏览器拦截了播放，请再点一次“听一听”，并检查设备音量。");
           return;
         }
-        setSoundError("新语音尚未安装，朗读暂时不可用。文字和图片仍可使用。");
+        setSoundError("这条语音暂时无法播放，请联网后重试。文字和图片仍可使用。");
         return;
       }
     }
@@ -675,11 +666,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("#voice-status").textContent = "发音人暂时无法加载，请检查网络后刷新页面。";
     $("#voice-status").hidden = false;
   });
-  // Offline support: the app shell is precached by sw.js and narration is
-  // cached on first play, so a lesson started online keeps working offline.
-  // Registration is deferred to window load so it never competes with the
-  // first paint or the first audio unlock; a failed registration (for
-  // example file:// preview) only logs and the app works online as before.
+  // Defer offline setup until the page has loaded.
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
       navigator.serviceWorker.register("sw.js").catch(error => {
